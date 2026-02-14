@@ -94,6 +94,22 @@ typedef struct {
     float feed_motor_rpm; ///< 供弹电机转速 (RPM)
 } __attribute__((packed)) Control_Frame_t;
 
+/**
+ * @brief 反馈帧结构体
+ * 帧格式: [帧头1B][x4B][y4B][theta4B][vx4B][vy4B][vw4B][feed_rpm4B][帧尾1B]
+ */
+typedef struct {
+    uint8_t header;       ///< 帧头 (0x55)
+    float x;              ///< 位置x (m)
+    float y;              ///< 位置y (m)
+    float theta;          ///< 姿态角 (rad)
+    float vel_x;          ///< 实际速度x (m/s)
+    float vel_y;          ///< 实际速度y (m/s)
+    float vel_angular;    ///< 实际角速度 (rad/s)
+    float feed_rpm;       ///< 供弹电机实际转速 (RPM)
+    uint8_t tail;         ///< 帧尾 (0xAA)
+} __attribute__((packed)) Feedback_Frame_t;
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -178,6 +194,7 @@ static void Process_CAN2_Feedback(void);
 
 // UART通信函数
 static void Process_Control_Frame(void);
+static void Send_Feedback_Frame(void);
 
 /* USER CODE END PFP */
 
@@ -565,6 +582,39 @@ static void Process_CAN2_Feedback(void) {
 /* ==================== UART通信处理 ==================== */
 
 /**
+ * @brief 发送反馈帧
+ */
+static void Send_Feedback_Frame(void) {
+    static Feedback_Frame_t feedback;
+    
+    // 填充反馈数据
+    feedback.header = 0x55;
+    feedback.x = odometry.x;
+    feedback.y = odometry.y;
+    feedback.theta = odometry.theta;
+    feedback.vel_x = odometry.vel_x;         // 实际解算速度
+    feedback.vel_y = odometry.vel_y;
+    feedback.vel_angular = odometry.vel_angular;
+    feedback.feed_rpm = (float)feed_motor.speed; // 供弹电机实际转速
+    feedback.tail = 0xAA;
+    
+    // 切换RS485为发送模式
+    RS485_TX_MODE();
+    
+    // 简单的延时确保电平稳定
+    for(volatile int i=0; i<100; i++); 
+    
+    // 阻塞发送反馈数据
+    HAL_UART_Transmit(&huart1, (uint8_t*)&feedback, sizeof(Feedback_Frame_t), 10);
+    
+    // 等待发送完成 (虽然Transmit是阻塞的，但确保TC标志置位更安全)
+    // 注意：HAL_UART_Transmit 内部已经等待了 TC
+    
+    // 切换回接收模式
+    RS485_RX_MODE();
+}
+
+/**
  * @brief 处理接收到的控制帧
  */
 static void Process_Control_Frame(void) {
@@ -584,6 +634,10 @@ static void Process_Control_Frame(void) {
         
         // 设置供弹电机PID目标转速
         feed_motor.pid.target = control_frame.feed_motor_rpm;
+        
+        // 立即发送反馈
+        Send_Feedback_Frame();
+        
     } else {
         // 帧头错误（只打印一次，避免刷屏）
         static uint32_t error_count = 0;
@@ -651,7 +705,7 @@ int main(void)
   rtt_printf("PID参数初始化完成: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
   
   // 初始化供弹电机PID参数
-  PID_Init(&feed_motor.pid, 1.0f, 0.1f, 0.0f, 10000.0f);
+  PID_Init(&feed_motor.pid, 1.0f, 0.1f, 0.0f, 5000.0f);
   rtt_printf("供弹电机PID参数初始化完成: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
   
   // 配置CAN过滤器
@@ -922,7 +976,7 @@ static void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-  huart1.Init.BaudRate = 115200;
+  huart1.Init.BaudRate = 921600;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;
