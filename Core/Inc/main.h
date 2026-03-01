@@ -83,8 +83,8 @@ void Error_Handler(void);
  */
 #define MAX_LINEAR_ACCELERATION  6.0f      ///< 最大线加速度 (m/s²)
 #define MAX_ANGULAR_ACCELERATION 6.0f      ///< 最大角加速度 (rad/s²)
-#define MAX_LINEAR_VELOCITY      4.0f      ///< 最大线速度 (m/s)
-#define MAX_ANGULAR_VELOCITY     3.14f     ///< 最大角速度 (rad/s)
+#define MAX_LINEAR_VELOCITY      6.0f      ///< 最大线速度 (m/s)
+#define MAX_ANGULAR_VELOCITY     10.0f     ///< 最大角速度 (rad/s)
 
 /**
  * @brief C620电调CAN通信相关ID定义
@@ -97,7 +97,7 @@ void Error_Handler(void);
  */
 #define UART_RX_BUFFER_SIZE      64        ///< UART接收缓冲区大小
 #define CONTROL_FRAME_HEADER     0xAA      ///< 控制帧帧头
-#define CONTROL_FRAME_SIZE       17        ///< 控制帧大小(字节): 1B帧头 + 4*4B浮点数
+#define CONTROL_FRAME_SIZE       33        ///< 控制帧大小(字节): 1B帧头 + 8*4B浮点数
 
 /**
  * @brief RS485方向控制宏

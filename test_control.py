@@ -39,6 +39,7 @@ class RobotController:
         self.feedback = {
             'x': 0.0, 'y': 0.0, 'theta': 0.0,
             'vx': 0.0, 'vy': 0.0, 'vw': 0.0,
+            'wheel_v1': 0.0, 'wheel_v2': 0.0, 'wheel_v3': 0.0, 'wheel_v4': 0.0,
             'feed_rpm': 0.0
         }
         
@@ -61,8 +62,8 @@ class RobotController:
     def _read_feedback(self):
         """读取反馈帧"""
         try:
-            # 反馈帧大小: 1B头 + 7个float + 1B尾 = 30字节
-            FEEDBACK_FRAME_SIZE = 30
+            # 反馈帧大小: 1B头 + 11个float + 1B尾 = 46字节
+            FEEDBACK_FRAME_SIZE = 46
             
             # 尝试读取数据
             if self.ser.in_waiting >= FEEDBACK_FRAME_SIZE:
@@ -70,20 +71,24 @@ class RobotController:
                 while self.ser.in_waiting > 0:
                     byte = self.ser.read(1)
                     if byte == b'\x55':
-                        # 找到帧头，读取剩余29字节
-                        if self.ser.in_waiting >= 29:
-                            data = self.ser.read(29)
+                        # 找到帧头，读取剩余45字节
+                        if self.ser.in_waiting >= 45:
+                            data = self.ser.read(45)
                             # 校验帧尾
                             if data[-1] == 0xAA:
-                                # 解析数据: 7个float (x, y, theta, vx, vy, vw, feed_rpm)
-                                floats = struct.unpack('<fffffff', data[:-1])
+                                # 解析数据: 11个float (x, y, theta, vx, vy, vw, wheel_v1~v4, feed_rpm)
+                                floats = struct.unpack('<fffffffffff', data[:-1])
                                 self.feedback['x'] = floats[0]
                                 self.feedback['y'] = floats[1]
                                 self.feedback['theta'] = floats[2]
                                 self.feedback['vx'] = floats[3]
                                 self.feedback['vy'] = floats[4]
                                 self.feedback['vw'] = floats[5]
-                                self.feedback['feed_rpm'] = floats[6]
+                                self.feedback['wheel_v1'] = floats[6]
+                                self.feedback['wheel_v2'] = floats[7]
+                                self.feedback['wheel_v3'] = floats[8]
+                                self.feedback['wheel_v4'] = floats[9]
+                                self.feedback['feed_rpm'] = floats[10]
                             # else:
                                 # print("反馈帧尾错误")
                         break
@@ -140,6 +145,7 @@ class RobotController:
         # 使用\r覆盖当前行，并在末尾添加输入提示符
         print(f"\r反馈: Pos({f['x']:.2f}, {f['y']:.2f}, {f['theta']:.2f}) "
               f"Vel({f['vx']:.2f}, {f['vy']:.2f}, {f['vw']:.2f}) "
+              f"W({f['wheel_v1']:.2f},{f['wheel_v2']:.2f},{f['wheel_v3']:.2f},{f['wheel_v4']:.2f}) "
               f"Feed({f['feed_rpm']:.0f})      > ", end="", flush=True)
 
     def send_for_duration(self, vel_x, vel_y, vel_angular, duration, feed_rpm=0.0):

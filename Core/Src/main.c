@@ -84,19 +84,25 @@ typedef struct {
 
 /**
  * @brief UART控制帧结构体
- * 帧格式: [帧头1B][vx4B][vy4B][vw4B][feed_rpm4B]
+ * 帧格式: [帧头1B][最大线加速度4B][最大角加速度4B][最大线速度4B][最大角速度4B]
+ *        [vx4B][vy4B][vw4B][feed_rpm4B]
  */
 typedef struct {
     uint8_t header;       ///< 帧头 (0xAA)
+    float max_linear_accel;   ///< 最大线加速度 (m/s²)
+    float max_angular_accel;  ///< 最大角加速度 (rad/s²)
+    float max_linear_vel;     ///< 最大线速度 (m/s)
+    float max_angular_vel;    ///< 最大角速度 (rad/s)
     float vel_x;          ///< x方向线速度 (m/s)
     float vel_y;          ///< y方向线速度 (m/s)
-    float vel_angular;    ///< 角速度 (rad/s)
+    float vel_angular;    ///< 角速度 (rad/s) 逆时针为正
     float feed_motor_rpm; ///< 供弹电机转速 (RPM)
 } __attribute__((packed)) Control_Frame_t;
 
 /**
  * @brief 反馈帧结构体
- * 帧格式: [帧头1B][x4B][y4B][theta4B][vx4B][vy4B][vw4B][feed_rpm4B][帧尾1B]
+ * 帧格式: [帧头1B][x4B][y4B][theta4B][vx4B][vy4B][vw4B][wheel1_v4B][wheel2_v4B]
+ *        [wheel3_v4B][wheel4_v4B][feed_rpm4B][帧尾1B]
  */
 typedef struct {
     uint8_t header;       ///< 帧头 (0x55)
@@ -106,6 +112,10 @@ typedef struct {
     float vel_x;          ///< 实际速度x (m/s)
     float vel_y;          ///< 实际速度y (m/s)
     float vel_angular;    ///< 实际角速度 (rad/s)
+    float wheel_vel_1;    ///< 1号轮实际线速度 (m/s)
+    float wheel_vel_2;    ///< 2号轮实际线速度 (m/s)
+    float wheel_vel_3;    ///< 3号轮实际线速度 (m/s)
+    float wheel_vel_4;    ///< 4号轮实际线速度 (m/s)
     float feed_rpm;       ///< 供弹电机实际转速 (RPM)
     uint8_t tail;         ///< 帧尾 (0xAA)
 } __attribute__((packed)) Feedback_Frame_t;
@@ -140,6 +150,10 @@ static uint8_t uart_rx_buffer[UART_RX_BUFFER_SIZE];        ///< UART接收缓冲
 static Control_Frame_t control_frame = {0};                ///< 控制帧
 static uint32_t last_control_time = 0;                     ///< 上次接收控制帧时间
 static bool control_timeout = false;                       ///< 控制超时标志
+static float max_linear_acceleration = MAX_LINEAR_ACCELERATION;   ///< 当前最大线加速度限制 (m/s²)
+static float max_angular_acceleration = MAX_ANGULAR_ACCELERATION; ///< 当前最大角加速度限制 (rad/s²)
+static float max_linear_velocity = MAX_LINEAR_VELOCITY;           ///< 当前最大线速度限制 (m/s)
+static float max_angular_velocity = MAX_ANGULAR_VELOCITY;         ///< 当前最大角速度限制 (rad/s)
 
 // CAN相关变量
 static CAN_TxHeaderTypeDef can_tx_header;                  ///< CAN发送报文头
@@ -180,6 +194,7 @@ static void Set_Target_Velocity(float target_vx, float target_vy, float target_v
 static void Update_Velocity_Smoother(void);
 static float Velocity_Limit(float velocity, float max_velocity);
 static float Acceleration_Limit(float target_velocity, float current_velocity, float max_acceleration, float dt);
+static float Resolve_Limit_Value(float received_value, float current_value, float default_value);
 
 // 里程计函数
 static void Update_Odometry(void);
@@ -330,15 +345,32 @@ static float Acceleration_Limit(float target_velocity, float current_velocity, f
 }
 
 /**
+ * @brief 解析并更新动态限制值
+ * @param received_value 接收到的限制值
+ * @param current_value 当前使用的限制值
+ * @param default_value 默认限制值
+ * @retval 可用的限制值
+ */
+static float Resolve_Limit_Value(float received_value, float current_value, float default_value) {
+    if (isfinite(received_value) && received_value > 0.0f) {
+        return received_value;
+    }
+    if (current_value > 0.0f) {
+        return current_value;
+    }
+    return default_value;
+}
+
+/**
  * @brief 设置目标速度
  * @param target_vx 目标x方向速度 (m/s)
  * @param target_vy 目标y方向速度 (m/s)
  * @param target_vw 目标角速度 (rad/s)
  */
 static void Set_Target_Velocity(float target_vx, float target_vy, float target_vw) {
-    velocity_smoother.target_vx = Velocity_Limit(target_vx, MAX_LINEAR_VELOCITY);
-    velocity_smoother.target_vy = Velocity_Limit(target_vy, MAX_LINEAR_VELOCITY);
-    velocity_smoother.target_vw = Velocity_Limit(target_vw, MAX_ANGULAR_VELOCITY);
+    velocity_smoother.target_vx = Velocity_Limit(target_vx, max_linear_velocity);
+    velocity_smoother.target_vy = Velocity_Limit(target_vy, max_linear_velocity);
+    velocity_smoother.target_vw = Velocity_Limit(target_vw, max_angular_velocity);
 }
 
 /**
@@ -365,11 +397,11 @@ static void Update_Velocity_Smoother(void) {
     
     // 应用加速度限制进行平滑
     velocity_smoother.current_vx = Acceleration_Limit(
-        velocity_smoother.target_vx, velocity_smoother.current_vx, MAX_LINEAR_ACCELERATION, dt);
+        velocity_smoother.target_vx, velocity_smoother.current_vx, max_linear_acceleration, dt);
     velocity_smoother.current_vy = Acceleration_Limit(
-        velocity_smoother.target_vy, velocity_smoother.current_vy, MAX_LINEAR_ACCELERATION, dt);
+        velocity_smoother.target_vy, velocity_smoother.current_vy, max_linear_acceleration, dt);
     velocity_smoother.current_vw = Acceleration_Limit(
-        velocity_smoother.target_vw, velocity_smoother.current_vw, MAX_ANGULAR_ACCELERATION, dt);
+        velocity_smoother.target_vw, velocity_smoother.current_vw, max_angular_acceleration, dt);
     
     // 更新时间戳
     velocity_smoother.last_update_time = current_time;
@@ -586,6 +618,7 @@ static void Process_CAN2_Feedback(void) {
  */
 static void Send_Feedback_Frame(void) {
     static Feedback_Frame_t feedback;
+    float wheel_velocities[MOTOR_COUNT] = {0};
     
     // 填充反馈数据
     feedback.header = 0x55;
@@ -595,6 +628,16 @@ static void Send_Feedback_Frame(void) {
     feedback.vel_x = odometry.vel_x;         // 实际解算速度
     feedback.vel_y = odometry.vel_y;
     feedback.vel_angular = odometry.vel_angular;
+
+    // 计算四个轮子的实际线速度 (m/s)
+    for (int i = 0; i < MOTOR_COUNT; i++) {
+        wheel_velocities[i] = motors[i].speed * (RPM_TO_MS / GEAR_RATIO);
+    }
+    feedback.wheel_vel_1 = wheel_velocities[0];
+    feedback.wheel_vel_2 = wheel_velocities[1];
+    feedback.wheel_vel_3 = wheel_velocities[2];
+    feedback.wheel_vel_4 = wheel_velocities[3];
+
     feedback.feed_rpm = (float)feed_motor.speed; // 供弹电机实际转速
     feedback.tail = 0xAA;
     
@@ -628,6 +671,16 @@ static void Process_Control_Frame(void) {
             control_timeout = false;
             rtt_printf("✓ 控制信号恢复\r\n");
         }
+
+        // 更新动态限速参数
+        max_linear_acceleration = Resolve_Limit_Value(
+            control_frame.max_linear_accel, max_linear_acceleration, MAX_LINEAR_ACCELERATION);
+        max_angular_acceleration = Resolve_Limit_Value(
+            control_frame.max_angular_accel, max_angular_acceleration, MAX_ANGULAR_ACCELERATION);
+        max_linear_velocity = Resolve_Limit_Value(
+            control_frame.max_linear_vel, max_linear_velocity, MAX_LINEAR_VELOCITY);
+        max_angular_velocity = Resolve_Limit_Value(
+            control_frame.max_angular_vel, max_angular_velocity, MAX_ANGULAR_VELOCITY);
         
         // 设置目标速度
         Set_Target_Velocity(control_frame.vel_x, control_frame.vel_y, control_frame.vel_angular);
@@ -750,7 +803,7 @@ int main(void)
   
   // 启动UART DMA接收
   if (HAL_UART_Receive_DMA(&huart1, uart_rx_buffer, CONTROL_FRAME_SIZE) == HAL_OK) {
-      rtt_printf("✓ UART1 DMA接收已启动 (115200bps)\r\n");
+      rtt_printf("✓ UART1 DMA接收已启动 (921600bps)\r\n");
   } else {
       rtt_printf("✗ UART1 DMA启动失败\r\n");
   }
