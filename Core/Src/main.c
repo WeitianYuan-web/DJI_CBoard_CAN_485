@@ -751,14 +751,18 @@ int main(void)
   rtt_printf("电机数量: %d\r\n", MOTOR_COUNT);
   rtt_printf("=================================\r\n\r\n");
 
-  // 初始化电机PID参数
-  for (int i = 0; i < MOTOR_COUNT; i++) {
-      PID_Init(&motors[i].pid, 1.0f, 0.1f, 0.0f, 10000.0f);
-  }
-  rtt_printf("PID参数初始化完成: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
+  // 分别初始化四个底盘电机PID参数（便于独立调参）
+  PID_Init(&motors[0].pid, 1.4f, 0.13f, 0.0f, 10000.0f);
+  PID_Init(&motors[1].pid, 1.2f, 0.11f, 0.0f, 10000.0f);
+  PID_Init(&motors[2].pid, 1.0f, 0.1f, 0.0f, 10000.0f);
+  PID_Init(&motors[3].pid, 1.33f, 0.11f, 0.0f, 10000.0f);
+  rtt_printf("电机1 PID: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
+  rtt_printf("电机2 PID: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
+  rtt_printf("电机3 PID: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
+  rtt_printf("电机4 PID: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
   
   // 初始化供弹电机PID参数
-  PID_Init(&feed_motor.pid, 1.0f, 0.1f, 0.0f, 5000.0f);
+  PID_Init(&feed_motor.pid, 1.2f, 0.15f, 0.0f, 6000.0f);
   rtt_printf("供弹电机PID参数初始化完成: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
   
   // 配置CAN过滤器
