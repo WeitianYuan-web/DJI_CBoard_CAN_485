@@ -25,6 +25,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include "rtt_printf.h"  // RTT调试打印
+#include "../../component/devices/BMI088driver.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -102,7 +103,7 @@ typedef struct {
 /**
  * @brief 反馈帧结构体
  * 帧格式: [帧头1B][x4B][y4B][theta4B][vx4B][vy4B][vw4B][wheel1_v4B][wheel2_v4B]
- *        [wheel3_v4B][wheel4_v4B][feed_rpm4B][帧尾1B]
+ *        [wheel3_v4B][wheel4_v4B][feed_rpm4B][gyro_z4B][帧尾1B]
  */
 typedef struct {
     uint8_t header;       ///< 帧头 (0x55)
@@ -117,6 +118,7 @@ typedef struct {
     float wheel_vel_3;    ///< 3号轮实际线速度 (m/s)
     float wheel_vel_4;    ///< 4号轮实际线速度 (m/s)
     float feed_rpm;       ///< 供弹电机实际转速 (RPM)
+    float gyro_z;         ///< BMI088 z轴角速度 (rad/s)
     uint8_t tail;         ///< 帧尾 (0xAA)
 } __attribute__((packed)) Feedback_Frame_t;
 
@@ -135,6 +137,10 @@ typedef struct {
 /* Private variables ---------------------------------------------------------*/
 CAN_HandleTypeDef hcan1;
 CAN_HandleTypeDef hcan2;
+
+SPI_HandleTypeDef hspi1;
+DMA_HandleTypeDef hdma_spi1_rx;
+DMA_HandleTypeDef hdma_spi1_tx;
 
 UART_HandleTypeDef huart1;
 DMA_HandleTypeDef hdma_usart1_rx;
@@ -169,6 +175,11 @@ static CAN_RxHeaderTypeDef can2_rx_header;                 ///< CAN2接收报文
 static uint8_t can2_tx_data[8];                            ///< CAN2发送数据
 static uint8_t can2_rx_data[8];                            ///< CAN2接收数据
 static uint32_t can2_tx_mailbox;                           ///< CAN2发送邮箱
+static fp32 bmi088_gyro[3] = {0.0f, 0.0f, 0.0f};           ///< BMI088角速度(rad/s)
+static fp32 bmi088_accel[3] = {0.0f, 0.0f, 0.0f};          ///< BMI088加速度(m/s^2)
+static fp32 bmi088_temp = 0.0f;                            ///< BMI088温度(摄氏度)
+static uint8_t bmi088_init_error = BMI088_NO_ERROR;        ///< BMI088初始化错误码
+static volatile bool feedback_pending = false;             ///< 反馈发送挂起标志
 
 /* USER CODE END PV */
 
@@ -179,6 +190,7 @@ static void MX_DMA_Init(void);
 static void MX_CAN1_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_CAN2_Init(void);
+static void MX_SPI1_Init(void);
 /* USER CODE BEGIN PFP */
 
 // PID控制函数
@@ -639,6 +651,7 @@ static void Send_Feedback_Frame(void) {
     feedback.wheel_vel_4 = wheel_velocities[3];
 
     feedback.feed_rpm = (float)feed_motor.speed; // 供弹电机实际转速
+    feedback.gyro_z = bmi088_gyro[2];
     feedback.tail = 0xAA;
     
     // 切换RS485为发送模式
@@ -688,8 +701,8 @@ static void Process_Control_Frame(void) {
         // 设置供弹电机PID目标转速
         feed_motor.pid.target = control_frame.feed_motor_rpm;
         
-        // 立即发送反馈
-        Send_Feedback_Frame();
+        // 标记需要发送反馈，由主循环异步发送
+        feedback_pending = true;
         
     } else {
         // 帧头错误（只打印一次，避免刷屏）
@@ -737,6 +750,7 @@ int main(void)
   MX_CAN1_Init();
   MX_USART1_UART_Init();
   MX_CAN2_Init();
+  MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
 
   // 初始化RTT
@@ -750,6 +764,13 @@ int main(void)
   rtt_printf("系统时钟: %lu MHz\r\n", HAL_RCC_GetSysClockFreq() / 1000000);
   rtt_printf("电机数量: %d\r\n", MOTOR_COUNT);
   rtt_printf("=================================\r\n\r\n");
+
+  bmi088_init_error = BMI088_init();
+  if (bmi088_init_error == BMI088_NO_ERROR) {
+      rtt_printf("BMI088 初始化成功 (SPI)\r\n");
+  } else {
+      rtt_printf("BMI088 初始化失败, error=0x%02X\r\n", bmi088_init_error);
+  }
 
   // 分别初始化四个底盘电机PID参数（便于独立调参）
   PID_Init(&motors[0].pid, 1.4f, 0.13f, 0.0f, 10000.0f);
@@ -857,6 +878,17 @@ int main(void)
             motors[i].pid.target = target_rpm;
         }
     }
+
+    static uint32_t last_bmi088_time = 0;
+    if ((bmi088_init_error == BMI088_NO_ERROR) && (HAL_GetTick() - last_bmi088_time >= 5)) {
+        last_bmi088_time = HAL_GetTick();
+        BMI088_read(bmi088_gyro, bmi088_accel, &bmi088_temp);
+    }
+
+    if (feedback_pending) {
+        feedback_pending = false;
+        Send_Feedback_Frame();
+    }
     
     // 定期打印状态信息（每1秒）
     static uint32_t last_print_time = 0;
@@ -888,7 +920,15 @@ int main(void)
         } else {
             rtt_printf("✓正常");
         }
-        
+
+        if (bmi088_init_error == BMI088_NO_ERROR) {
+            rtt_printf(", BMI088 A(%.3f,%.3f,%.3f) G(%.3f,%.3f,%.3f) T=%.2fC",
+                       bmi088_accel[0], bmi088_accel[1], bmi088_accel[2],
+                       bmi088_gyro[0], bmi088_gyro[1], bmi088_gyro[2], bmi088_temp);
+        } else {
+            rtt_printf(", BMI088未就绪(0x%02X)", bmi088_init_error);
+        }
+
         rtt_printf("\r\n");
     }
     
@@ -1018,6 +1058,44 @@ static void MX_CAN2_Init(void)
 }
 
 /**
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI1_Init(void)
+{
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
+  /* SPI1 parameter configuration*/
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_HIGH;
+  hspi1.Init.CLKPhase = SPI_PHASE_2EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_32;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi1.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
   * @brief USART1 Initialization Function
   * @param None
   * @retval None
@@ -1060,9 +1138,15 @@ static void MX_DMA_Init(void)
   __HAL_RCC_DMA2_CLK_ENABLE();
 
   /* DMA interrupt init */
+  /* DMA2_Stream0_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
   /* DMA2_Stream2_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA2_Stream2_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA2_Stream2_IRQn);
+  /* DMA2_Stream3_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream3_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream3_IRQn);
   /* DMA2_Stream7_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA2_Stream7_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA2_Stream7_IRQn);
@@ -1085,9 +1169,29 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOD_CLK_ENABLE();
   __HAL_RCC_GPIOH_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(CS1_ACCEL_GPIO_Port, CS1_ACCEL_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(RS485_CR_GPIO_Port, RS485_CR_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(CS1_GYRO_GPIO_Port, CS1_GYRO_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin : CS1_ACCEL_Pin */
+  GPIO_InitStruct.Pin = CS1_ACCEL_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(CS1_ACCEL_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : INT1_ACCEL_Pin INT1_GRYO_Pin */
+  GPIO_InitStruct.Pin = INT1_ACCEL_Pin|INT1_GRYO_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : RS485_CR_Pin */
   GPIO_InitStruct.Pin = RS485_CR_Pin;
@@ -1095,6 +1199,13 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(RS485_CR_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : CS1_GYRO_Pin */
+  GPIO_InitStruct.Pin = CS1_GYRO_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(CS1_GYRO_GPIO_Port, &GPIO_InitStruct);
 
 /* USER CODE BEGIN MX_GPIO_Init_2 */
 /* USER CODE END MX_GPIO_Init_2 */
@@ -1122,12 +1233,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
     if (huart->Instance == USART1) {
         // 将接收到的数据复制到控制帧结构体
         memcpy(&control_frame, uart_rx_buffer, sizeof(Control_Frame_t));
-        
-        // 处理控制帧
-        Process_Control_Frame();
-        
+
         // 重新启动DMA接收
         HAL_UART_Receive_DMA(&huart1, uart_rx_buffer, CONTROL_FRAME_SIZE);
+
+        // 处理控制帧
+        Process_Control_Frame();
     }
 }
 
