@@ -86,7 +86,7 @@ typedef struct {
 /**
  * @brief UART控制帧结构体
  * 帧格式: [帧头1B][最大线加速度4B][最大角加速度4B][最大线速度4B][最大角速度4B]
- *        [vx4B][vy4B][vw4B][feed_rpm4B]
+ *        [vx4B][vy4B][vw4B][feed_rpm4B][crc16 2B]
  */
 typedef struct {
     uint8_t header;       ///< 帧头 (0xAA)
@@ -98,12 +98,13 @@ typedef struct {
     float vel_y;          ///< y方向线速度 (m/s)
     float vel_angular;    ///< 角速度 (rad/s) 逆时针为正
     float feed_motor_rpm; ///< 供弹电机转速 (RPM)
+    uint16_t crc;         ///< CRC16校验
 } __attribute__((packed)) Control_Frame_t;
 
 /**
  * @brief 反馈帧结构体
  * 帧格式: [帧头1B][x4B][y4B][theta4B][vx4B][vy4B][vw4B][wheel1_v4B][wheel2_v4B]
- *        [wheel3_v4B][wheel4_v4B][feed_rpm4B][gyro_z4B][帧尾1B]
+ *        [wheel3_v4B][wheel4_v4B][feed_rpm4B][gyro_z4B][crc16 2B][帧尾1B]
  */
 typedef struct {
     uint8_t header;       ///< 帧头 (0x55)
@@ -119,6 +120,7 @@ typedef struct {
     float wheel_vel_4;    ///< 4号轮实际线速度 (m/s)
     float feed_rpm;       ///< 供弹电机实际转速 (RPM)
     float gyro_z;         ///< BMI088 z轴角速度 (rad/s)
+    uint16_t crc;         ///< CRC16校验
     uint8_t tail;         ///< 帧尾 (0xAA)
 } __attribute__((packed)) Feedback_Frame_t;
 
@@ -179,7 +181,15 @@ static fp32 bmi088_gyro[3] = {0.0f, 0.0f, 0.0f};           ///< BMI088角速度(
 static fp32 bmi088_accel[3] = {0.0f, 0.0f, 0.0f};          ///< BMI088加速度(m/s^2)
 static fp32 bmi088_temp = 0.0f;                            ///< BMI088温度(摄氏度)
 static uint8_t bmi088_init_error = BMI088_NO_ERROR;        ///< BMI088初始化错误码
-static volatile bool feedback_pending = false;             ///< 反馈发送挂起标志
+static volatile bool control_frame_pending = false;
+static Control_Frame_t control_frame_isr = {0};
+static volatile bool feedback_pending = false;
+static volatile bool uart_feedback_tx_busy = false;
+static volatile uint32_t last_control_rx_tick = 0;
+static uint32_t uart_error_count = 0;
+static uint8_t control_stream_buffer[256] = {0};
+static uint16_t control_stream_length = 0;
+static uint32_t control_crc_error_count = 0;
 
 /* USER CODE END PV */
 
@@ -221,7 +231,9 @@ static void Process_CAN2_Feedback(void);
 
 // UART通信函数
 static void Process_Control_Frame(void);
-static void Send_Feedback_Frame(void);
+static bool Send_Feedback_Frame(void);
+static uint16_t CRC16_CCITT(const uint8_t *data, uint16_t length);
+static void Parse_Control_Stream(const uint8_t *data, uint16_t length);
 
 /* USER CODE END PFP */
 
@@ -229,6 +241,77 @@ static void Send_Feedback_Frame(void);
 /* USER CODE BEGIN 0 */
 
 /* ==================== PID控制器实现 ==================== */
+
+static uint16_t CRC16_CCITT(const uint8_t *data, uint16_t length) {
+    uint16_t crc = 0xFFFF;
+    for (uint16_t i = 0; i < length; i++) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (uint8_t bit = 0; bit < 8; bit++) {
+            if (crc & 0x8000) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021);
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    return crc;
+}
+
+static void Parse_Control_Stream(const uint8_t *data, uint16_t length) {
+    if ((data == NULL) || (length == 0U)) {
+        return;
+    }
+
+    if ((uint16_t)(control_stream_length + length) > (uint16_t)sizeof(control_stream_buffer)) {
+        control_stream_length = 0;
+    }
+
+    memcpy(&control_stream_buffer[control_stream_length], data, length);
+    control_stream_length = (uint16_t)(control_stream_length + length);
+
+    while (control_stream_length >= CONTROL_FRAME_SIZE) {
+        uint16_t header_index = 0;
+        bool header_found = false;
+
+        for (header_index = 0; header_index < control_stream_length; header_index++) {
+            if (control_stream_buffer[header_index] == CONTROL_FRAME_HEADER) {
+                header_found = true;
+                break;
+            }
+        }
+
+        if (!header_found) {
+            control_stream_length = 0;
+            break;
+        }
+
+        if (header_index > 0U) {
+            memmove(control_stream_buffer, &control_stream_buffer[header_index], (size_t)(control_stream_length - header_index));
+            control_stream_length = (uint16_t)(control_stream_length - header_index);
+        }
+
+        if (control_stream_length < CONTROL_FRAME_SIZE) {
+            break;
+        }
+
+        uint16_t received_crc = (uint16_t)control_stream_buffer[CONTROL_FRAME_SIZE - 2U] |
+                                ((uint16_t)control_stream_buffer[CONTROL_FRAME_SIZE - 1U] << 8);
+        uint16_t calculated_crc = CRC16_CCITT(control_stream_buffer, (uint16_t)(CONTROL_FRAME_SIZE - 2U));
+
+        if (received_crc == calculated_crc) {
+            memcpy(&control_frame_isr, control_stream_buffer, sizeof(Control_Frame_t));
+            control_frame_pending = true;
+            last_control_rx_tick = HAL_GetTick();
+
+            memmove(control_stream_buffer, &control_stream_buffer[CONTROL_FRAME_SIZE], (size_t)(control_stream_length - CONTROL_FRAME_SIZE));
+            control_stream_length = (uint16_t)(control_stream_length - CONTROL_FRAME_SIZE);
+        } else {
+            control_crc_error_count++;
+            memmove(control_stream_buffer, &control_stream_buffer[1], (size_t)(control_stream_length - 1U));
+            control_stream_length--;
+        }
+    }
+}
 
 /**
  * @brief 初始化PID控制器
@@ -628,7 +711,7 @@ static void Process_CAN2_Feedback(void) {
 /**
  * @brief 发送反馈帧
  */
-static void Send_Feedback_Frame(void) {
+static bool Send_Feedback_Frame(void) {
     static Feedback_Frame_t feedback;
     float wheel_velocities[MOTOR_COUNT] = {0};
     
@@ -652,28 +735,41 @@ static void Send_Feedback_Frame(void) {
 
     feedback.feed_rpm = (float)feed_motor.speed; // 供弹电机实际转速
     feedback.gyro_z = bmi088_gyro[2];
+    feedback.crc = CRC16_CCITT((const uint8_t *)&feedback, (uint16_t)(sizeof(Feedback_Frame_t) - sizeof(feedback.crc) - sizeof(feedback.tail)));
     feedback.tail = 0xAA;
     
-    // 切换RS485为发送模式
+    if (uart_feedback_tx_busy) {
+        return false;
+    }
+
     RS485_TX_MODE();
-    
-    // 简单的延时确保电平稳定
-    for(volatile int i=0; i<100; i++); 
-    
-    // 阻塞发送反馈数据
-    HAL_UART_Transmit(&huart1, (uint8_t*)&feedback, sizeof(Feedback_Frame_t), 10);
-    
-    // 等待发送完成 (虽然Transmit是阻塞的，但确保TC标志置位更安全)
-    // 注意：HAL_UART_Transmit 内部已经等待了 TC
-    
-    // 切换回接收模式
-    RS485_RX_MODE();
+
+    if (HAL_UART_Transmit_IT(&huart1, (uint8_t *)&feedback, sizeof(Feedback_Frame_t)) == HAL_OK) {
+        uart_feedback_tx_busy = true;
+        return true;
+    } else {
+        RS485_RX_MODE();
+        return false;
+    }
 }
 
 /**
  * @brief 处理接收到的控制帧
  */
 static void Process_Control_Frame(void) {
+    uint16_t received_crc = control_frame.crc;
+    uint16_t calculated_crc = CRC16_CCITT((const uint8_t *)&control_frame, (uint16_t)(sizeof(Control_Frame_t) - sizeof(control_frame.crc)));
+
+    if (calculated_crc != received_crc) {
+        static uint32_t crc_error_count = 0;
+        crc_error_count++;
+        if (crc_error_count % 50 == 1) {
+            rtt_printf("⚠ 控制帧CRC错误 recv=0x%04X calc=0x%04X, 已忽略 %lu 次\r\n",
+                       received_crc, calculated_crc, crc_error_count);
+        }
+        return;
+    }
+
     // 检查帧头
     if (control_frame.header == CONTROL_FRAME_HEADER) {
         // 更新最后控制时间
@@ -700,8 +796,7 @@ static void Process_Control_Frame(void) {
         
         // 设置供弹电机PID目标转速
         feed_motor.pid.target = control_frame.feed_motor_rpm;
-        
-        // 标记需要发送反馈，由主循环异步发送
+
         feedback_pending = true;
         
     } else {
@@ -773,10 +868,10 @@ int main(void)
   }
 
   // 分别初始化四个底盘电机PID参数（便于独立调参）
-  PID_Init(&motors[0].pid, 1.4f, 0.13f, 0.0f, 10000.0f);
-  PID_Init(&motors[1].pid, 1.2f, 0.11f, 0.0f, 10000.0f);
-  PID_Init(&motors[2].pid, 1.0f, 0.1f, 0.0f, 10000.0f);
-  PID_Init(&motors[3].pid, 1.33f, 0.11f, 0.0f, 10000.0f);
+  PID_Init(&motors[0].pid, 2.2f, 0.12f, 0.0f, 10000.0f);
+  PID_Init(&motors[1].pid, 2.0f, 0.08f, 0.0f, 10000.0f);
+  PID_Init(&motors[2].pid, 1.9f, 0.1f, 0.0f, 10000.0f);
+  PID_Init(&motors[3].pid, 2.1f, 0.10f, 0.0f, 10000.0f);
   rtt_printf("电机1 PID: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
   rtt_printf("电机2 PID: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
   rtt_printf("电机3 PID: Kp=%.1f, Ki=%.1f, Kd=%.1f\r\n", 1.0f, 0.1f, 0.0f);
@@ -826,9 +921,10 @@ int main(void)
   RS485_RX_MODE();
   rtt_printf("RS485设置为接收模式\r\n");
   
-  // 启动UART DMA接收
-  if (HAL_UART_Receive_DMA(&huart1, uart_rx_buffer, CONTROL_FRAME_SIZE) == HAL_OK) {
-      rtt_printf("✓ UART1 DMA接收已启动 (921600bps)\r\n");
+  // 启动UART接收空闲中断DMA，支持流式重同步解析
+  if (HAL_UARTEx_ReceiveToIdle_DMA(&huart1, uart_rx_buffer, UART_RX_BUFFER_SIZE) == HAL_OK) {
+      __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
+      rtt_printf("✓ UART1 DMA接收已启动 (IDLE模式, 921600bps)\r\n");
   } else {
       rtt_printf("✗ UART1 DMA启动失败\r\n");
   }
@@ -885,9 +981,18 @@ int main(void)
         BMI088_read(bmi088_gyro, bmi088_accel, &bmi088_temp);
     }
 
-    if (feedback_pending) {
-        feedback_pending = false;
-        Send_Feedback_Frame();
+    if (control_frame_pending) {
+        __disable_irq();
+        memcpy(&control_frame, &control_frame_isr, sizeof(Control_Frame_t));
+        control_frame_pending = false;
+        __enable_irq();
+        Process_Control_Frame();
+    }
+
+    if (feedback_pending && (HAL_GetTick() - last_control_rx_tick >= 1U)) {
+        if (Send_Feedback_Frame()) {
+            feedback_pending = false;
+        }
     }
     
     // 定期打印状态信息（每1秒）
@@ -927,6 +1032,10 @@ int main(void)
                        bmi088_gyro[0], bmi088_gyro[1], bmi088_gyro[2], bmi088_temp);
         } else {
             rtt_printf(", BMI088未就绪(0x%02X)", bmi088_init_error);
+        }
+
+        if (uart_error_count > 0) {
+            rtt_printf(", UART错误=%lu", uart_error_count);
         }
 
         rtt_printf("\r\n");
@@ -1111,7 +1220,7 @@ static void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-  huart1.Init.BaudRate = 921600;
+  huart1.Init.BaudRate = 460800;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;
@@ -1225,20 +1334,11 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
     }
 }
 
-/**
- * @brief UART接收完成回调
- * @param huart UART句柄指针
- */
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
     if (huart->Instance == USART1) {
-        // 将接收到的数据复制到控制帧结构体
-        memcpy(&control_frame, uart_rx_buffer, sizeof(Control_Frame_t));
-
-        // 重新启动DMA接收
-        HAL_UART_Receive_DMA(&huart1, uart_rx_buffer, CONTROL_FRAME_SIZE);
-
-        // 处理控制帧
-        Process_Control_Frame();
+        Parse_Control_Stream(uart_rx_buffer, Size);
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart1, uart_rx_buffer, UART_RX_BUFFER_SIZE);
+        __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
     }
 }
 
@@ -1248,21 +1348,23 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
  */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
     if (huart->Instance == USART1) {
-        // 记录错误（降低打印频率）
-        static uint32_t uart_error_count = 0;
         uart_error_count++;
-        if (uart_error_count % 100 == 1) {
-            rtt_printf("⚠ UART错误 x%lu\r\n", uart_error_count);
-        }
-        
-        // 清除错误标志并重新启动DMA接收
         volatile uint32_t temp;
         temp = huart->Instance->SR;
         temp = huart->Instance->DR;
         (void)temp;
-        
-        // 重新启动DMA接收
-        HAL_UART_Receive_DMA(&huart1, uart_rx_buffer, CONTROL_FRAME_SIZE);
+
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart1, uart_rx_buffer, UART_RX_BUFFER_SIZE);
+        __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
+        RS485_RX_MODE();
+        uart_feedback_tx_busy = false;
+    }
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart) {
+    if (huart->Instance == USART1) {
+        RS485_RX_MODE();
+        uart_feedback_tx_busy = false;
     }
 }
 

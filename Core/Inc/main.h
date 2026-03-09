@@ -105,7 +105,7 @@ void Error_Handler(void);
  */
 #define UART_RX_BUFFER_SIZE      64        ///< UART接收缓冲区大小
 #define CONTROL_FRAME_HEADER     0xAA      ///< 控制帧帧头
-#define CONTROL_FRAME_SIZE       33        ///< 控制帧大小(字节): 1B帧头 + 8*4B浮点数
+#define CONTROL_FRAME_SIZE       35        ///< 控制帧大小(字节): 1B帧头 + 8*4B浮点数 + 2B CRC16
 
 /**
  * @brief RS485方向控制宏
